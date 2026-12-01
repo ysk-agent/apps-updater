@@ -255,3 +255,17 @@ device, so v0.2.5 moves the download path to Cronet (Chromium's
 network stack via Play services) — the stack Chrome itself
 uses, which measured ~21 MB/s for the same asset on the same
 phone. Segmented parallel download is kept on top of it.
+
+## Package matching rework (v0.2.7)
+
+Until v0.2.6 a row's package name was resolved under the bare
+asset file name, with a curated file-name map outranking
+anything probed from the asset itself, and mapped files were
+never probed at all. When yt-player moved to the
+yt-offline-player repository under a new package, both
+repositories' rows (same asset name, yt-player.apk) kept
+resolving to the stale mapped package and showed "not
+installed" for an installed app. v0.2.7 keys learned packages
+by repository + file name, probes every row's own asset once
+per asset version (curated files included), and lets the
+probed value outrank the curated hint, logging disagreements.

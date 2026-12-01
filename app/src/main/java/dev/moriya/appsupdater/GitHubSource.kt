@@ -346,13 +346,15 @@ object GitHubSource {
                     }
                 }
             }
-            // Package learning (v0.2.1): rows whose package is in
-            // neither the curated map nor the learned map get one
-            // range probe of their own asset (see PackageProbe),
-            // on this same pool, before the scan is reported done —
-            // so the rows the caller renders already know their
-            // installed version and update judgement.
-            learnUnknownPackages(context, result, pool)
+            // Package learning (v0.2.1, keying and precedence
+            // reworked in v0.2.7): every row whose own asset has
+            // not been probed for its current version gets one
+            // range probe (see PackageProbe), on this same pool,
+            // before the scan is reported done — so the rows the
+            // caller renders already know their installed version
+            // and update judgement. Curated-map files are probed
+            // too: the probe is what verifies the map.
+            learnPackages(context, result, pool)
             lastScanFailure = scanFailureRef.get()
             timings.totalMs = Timing.now() - totalStart
             Timing.log("github total", timings.totalMs!!)
@@ -362,21 +364,21 @@ object GitHubSource {
         }
     }
 
-    /** Probe the assets of every item whose package name is still
-     *  unknown, in parallel on the scan pool, and persist what was
-     *  learned. Files already covered by the curated map or a
-     *  previous probe are never probed again. A failed probe
-     *  changes nothing: the row renders exactly as in v0.2.0 and
-     *  the next scan retries. */
-    private fun learnUnknownPackages(
+    /** Probe the asset of every item whose package has not been
+     *  learned from that asset's current version, in parallel on
+     *  the scan pool, and persist what was learned under the
+     *  row's repository+file key (Store.packageKey). A row is
+     *  probed at most once per asset version; a failed probe
+     *  changes nothing and the next scan retries. */
+    private fun learnPackages(
         context: Context,
         items: List<ApkItem>,
         pool: ExecutorService
     ) {
         val targets = items
             .filter { it.downloadUrl != null && it.size > 0 }
-            .distinctBy { it.fileName }
-            .filter { Store.packageFor(context, it.fileName) == null }
+            .distinctBy { Store.packageKey(it) }
+            .filter { Store.packageProbeNeeded(context, it) }
         if (targets.isEmpty()) return
         val futures = targets.map { item ->
             item to pool.submit(Callable<PackageProbe.Outcome> {
@@ -398,7 +400,10 @@ object GitHubSource {
                 null
             }
             if (outcome?.packageName != null) {
-                Store.learnPackage(context, item.fileName, outcome.packageName)
+                Store.learnPackage(
+                    context, Store.packageKey(item), outcome.packageName,
+                    Store.packageVersionKey(item)
+                )
             }
         }
     }

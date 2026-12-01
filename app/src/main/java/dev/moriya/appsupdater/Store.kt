@@ -73,49 +73,108 @@ object Store {
     const val DOWNLOADS_REL_PATH = "Download/apps-updater"
     const val DOWNLOADS_ABS_DIR = "/sdcard/Download/apps-updater"
 
-    /** APK file name -> package name, for installed-version display. */
+    /**
+     * APK file name -> package name hints, used only until the
+     * row's own asset has been probed (see [packageFor]). A hint
+     * is curation and can go stale when a project moves
+     * repositories or renames its package: the yt-player.apk hint
+     * still named app.ytplayer after the player had moved to the
+     * yt-offline-player repository as dev.moriya.ytplayer, so
+     * every row for that file showed "not installed" while the
+     * app was in fact installed (the v0.2.7 bug). Probed values
+     * therefore outrank hints.
+     */
     val KNOWN_PACKAGES = mapOf(
         "phonenode-app.apk" to "dev.moriya.phonenode",
         "phonenode-helper.apk" to "dev.moriya.phonenode.helper",
         "phone-node-waker.apk" to "dev.moriya.phonenode.waker",
-        "yt-player.apk" to "app.ytplayer",
+        "yt-player.apk" to "dev.moriya.ytplayer",
         "apps-updater.apk" to "dev.moriya.appsupdater",
         "mokavpn.apk" to "dev.moriya.vpn"
     )
 
-    private const val KEY_PKG_PREFIX = "pkg_"
+    private const val KEY_PKG_PREFIX = "pkg2_"
+    private const val KEY_PKG_VER_PREFIX = "pkg2ver_"
 
-    /** Package name learned by probing the release asset itself
-     *  (v0.2.1, see PackageProbe), persisted per file name so the
-     *  probe runs at most once per file. */
-    fun learnedPackage(context: Context, fileName: String): String? =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_PKG_PREFIX + fileName, null)
+    /**
+     * Identity under which a row's package is learned and looked
+     * up: repository (project) + file name (v0.2.7). Until
+     * v0.2.6 the key was the bare file name, so two repositories
+     * publishing the same asset name (yt-player and
+     * yt-offline-player both ship yt-player.apk) shared a single
+     * package slot and could not hold different packages.
+     */
+    fun packageKey(item: ApkItem): String = "${item.project}/${item.fileName}"
 
-    fun learnPackage(context: Context, fileName: String, packageName: String) {
+    /**
+     * What a learned package was learned FROM: the asset's
+     * SHA-256 when the release carries one, else its version
+     * name and size. When a newer release changes the asset, the
+     * stored key no longer matches and the asset is probed
+     * again, so a package rename shipped in a new release is
+     * picked up instead of being masked by the old learned value.
+     */
+    fun packageVersionKey(item: ApkItem): String? =
+        item.assetDigest ?: item.update?.sha256
+            ?: item.update?.versionName?.let { "$it/${item.size}" }
+
+    /** Package name learned by probing this row's own release
+     *  asset (see PackageProbe), or null when never probed. */
+    fun learnedPackage(context: Context, key: String): String? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_PKG_PREFIX + fileName, packageName).apply()
+            .getString(KEY_PKG_PREFIX + key, null)
+
+    /** The version key [learnedPackage] was learned from. */
+    fun learnedPackageVersionKey(context: Context, key: String): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PKG_VER_PREFIX + key, null)
+
+    fun learnPackage(
+        context: Context, key: String, packageName: String, versionKey: String?
+    ) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PKG_PREFIX + key, packageName)
+            .putString(KEY_PKG_VER_PREFIX + key, versionKey)
+            .apply()
+    }
+
+    /** True when the row's asset still needs a (re-)probe: no
+     *  learned package, or the learned one came from a different
+     *  asset version than the one now on offer. Files covered by
+     *  the curated map are probed too — that is what verifies the
+     *  map against the real asset. */
+    fun packageProbeNeeded(context: Context, item: ApkItem): Boolean {
+        val key = packageKey(item)
+        learnedPackage(context, key) ?: return true
+        val versionKey = packageVersionKey(item) ?: return false
+        return learnedPackageVersionKey(context, key) != versionKey
     }
 
     /**
-     * The package name for [fileName], from the curated
-     * [KNOWN_PACKAGES] map or, failing that, the learned map. A
-     * learned value never silently overrides a known entry: the
-     * map is curated and the probe is heuristic, so on disagreement
-     * the known entry wins and the disagreement is logged.
+     * The package name for [item]'s row. A value probed from the
+     * row's own current asset wins: it is the ground truth for
+     * what installing this row would put on the device. The
+     * curated [KNOWN_PACKAGES] hint is only a fallback for rows
+     * not probed yet (or whose asset moved on since the last
+     * probe), and a disagreement between a fresh probe and the
+     * hint is logged. This reverses the pre-v0.2.7 precedence,
+     * under which a stale hint silently overrode the real
+     * package forever and the probe never ran for mapped files.
      */
-    fun packageFor(context: Context, fileName: String): String? {
-        val known = KNOWN_PACKAGES[fileName]
-        val learned = learnedPackage(context, fileName)
-        if (known != null) {
-            if (learned != null && learned != known) {
+    fun packageFor(context: Context, item: ApkItem): String? {
+        val key = packageKey(item)
+        val learned = learnedPackage(context, key)
+        val hint = KNOWN_PACKAGES[item.fileName]
+        if (learned != null && !packageProbeNeeded(context, item)) {
+            if (hint != null && hint != learned) {
                 Timing.logLine(
-                    "package learned $learned for $fileName disagrees with known $known; using known"
+                    "package probed $learned for $key disagrees with known $hint; using probed"
                 )
             }
-            return known
+            return learned
         }
-        return learned
+        return hint ?: learned
     }
 
     // -- prefs ------------------------------------------------------------
