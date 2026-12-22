@@ -389,7 +389,11 @@ if [ -n "$BLOCKED" ]; then
   else
     note_fail "failed scan did not show the failure notice (see window_dump_fail.xml)"
   fi
-  if grep -q "apps-updater.apk" window_dump_fail.xml; then
+  # Any persisted project row proves the list survived; the
+  # specific first row depends on scroll position and header
+  # height (the v0.2.8 auto-update header pushed apps-updater
+  # out of the dump while other rows remained).
+  if grep -q '\.apk"' window_dump_fail.xml; then
     echo "OK: persisted rows still rendered after the failed scan"
   else
     note_fail "persisted rows vanished after the failed scan (see window_dump_fail.xml)"
