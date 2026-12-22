@@ -203,7 +203,7 @@ class MainActivity : Activity() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(downloadReceiver, IntentFilter(DownloadService.ACTION_DOWNLOAD_STATE))
         }
-        refresh()
+        if (!isTestHookIntent(intent)) refresh()
     }
 
     override fun onDestroy() {
@@ -222,7 +222,11 @@ class MainActivity : Activity() {
         maybeRunTestDownload(intent)
         maybeRunTestAutoUpdate(intent)
         autoConsumed = false
-        refresh()
+        // Debug test hooks must not each trigger a full GitHub
+        // scan: the CI emulator test fires many of them, and the
+        // unauthenticated API quota on a shared runner IP is the
+        // binding constraint (observed exhausted in v0.2.8 CI).
+        if (!isTestHookIntent(intent)) refresh()
     }
 
     override fun onResume() {
@@ -260,6 +264,16 @@ class MainActivity : Activity() {
      * scan, candidate selection, and scheduling under test are the
      * real ones. Gated on FLAG_DEBUGGABLE like the download hook.
      */
+    /** True for the debug-only CI test hooks (download / auto
+     *  update). Always false in release builds. */
+    private fun isTestHookIntent(intent: Intent?): Boolean {
+        intent ?: return false
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            return false
+        }
+        return intent.hasExtra("test_file") || intent.hasExtra("test_auto_update")
+    }
+
     private fun maybeRunTestAutoUpdate(intent: Intent?) {
         intent ?: return
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
