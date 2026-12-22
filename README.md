@@ -269,3 +269,53 @@ installed" for an installed app. v0.2.7 keys learned packages
 by repository + file name, probes every row's own asset once
 per asset version (curated files included), and lets the
 probed value outrank the curated hint, logging disagreements.
+
+## Resumable downloads and Wi-Fi auto-update (v0.2.8)
+
+Downloads are resumable. The file is split into fixed 2 MiB
+segments (at most 8 fetched in parallel, as before), and a small
+JSON record next to the `.part` file tracks how many bytes of
+each segment are stored, keyed to the exact artifact (project,
+file name, size, expected digest). An interrupted download —
+bad line, process death, Wi-Fi loss — resumes each segment from
+its stored offset via `Range`, after verifying the 206 status
+and `Content-Range` before any byte is written; a server that
+ignores Range is detected the same way and falls back to a
+single stream, whose interrupted prefix is likewise recorded
+for the next attempt. Verification happens on the `.part`
+file: only SHA-256-verified bytes replace the previous
+completed file, so a mismatched or interrupted re-download can
+no longer destroy a good copy. A completed file that already
+matches the offered size and digest is never re-fetched —
+re-tapping download, a duplicated queue entry, or retrying
+after only the `Download/` publish failed all finish locally
+with no network traffic. Duplicate requests for a file already
+queued are folded into the pending job.
+
+Wi-Fi auto-update runs the whole cycle unattended: a persisted
+JobScheduler job whose required network is a Wi-Fi transport
+starts when Wi-Fi connects (even with the app process dead),
+checks GitHub Releases, downloads every installed app with a
+newer version, and installs it through this app's own
+PackageInstaller flow, one at a time, with Apps Updater itself
+last. Mobile data never triggers it: the job constraint is
+backed by a route re-check before the scan, each download, and
+each install — only unmetered Wi-Fi counts, including a VPN
+whose underlying network is Wi-Fi, and excluding metered Wi-Fi
+and any mobile route. Automatic checks are spaced at least two
+hours apart (sooner after a problem, still Wi-Fi-gated). The
+main screen shows the toggle (on by default) and the last
+automatic run's time and result; manual downloads remain
+available on any network. Rows whose package is unknown, that
+are not installed, that lack a digest, or whose file name is
+published by two projects are left to manual handling.
+
+The pure decision logic (segmentation/resume geometry,
+auto-update selection, Wi-Fi route decision) lives in
+`Logic.kt` with JVM unit tests run in CI. The emulator test
+additionally fault-injects the Range server
+(`ci/range_server.py`: `drop_always`, `ignore_range`, request
+log) and asserts that a resumed download fetches only the
+missing tail, a completed re-run fetches nothing, a mismatch
+preserves the previous file, and the auto-update job is armed
+with its toggle on screen.

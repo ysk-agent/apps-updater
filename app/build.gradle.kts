@@ -11,8 +11,8 @@ android {
         applicationId = "dev.moriya.appsupdater"
         minSdk = 29
         targetSdk = 34
-        versionCode = 22
-        versionName = "0.2.7"
+        versionCode = 23
+        versionName = "0.2.8"
     }
 
     // Pinned signing key, same pattern as yt-player / phone-node-waker:
@@ -64,4 +64,7 @@ android {
 // scan/API path keeps HttpURLConnection (small JSON, unaffected).
 dependencies {
     implementation("com.google.android.gms:play-services-cronet:18.1.1")
+    // JVM unit tests for the pure logic (Logic.kt): segmentation /
+    // resume geometry, auto-update selection, Wi-Fi route decision.
+    testImplementation("junit:junit:4.13.2")
 }

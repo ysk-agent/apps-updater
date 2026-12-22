@@ -44,6 +44,23 @@ class DownloadService : Service() {
             return START_NOT_STICKY
         }
         val installAfter = intent.getBooleanExtra(X_INSTALL_AFTER, false)
+        // Dedupe (v0.2.8): a second request for a file already
+        // queued or downloading must not queue a second transfer
+        // behind the first. It only upgrades the pending job to
+        // install afterwards when asked. (Store.download also
+        // refuses to re-fetch a completed file, so even a request
+        // that slips past this costs no network.)
+        synchronized(this) {
+            if (item.fileName in activeKeys) {
+                if (installAfter) installRequests += item.fileName
+                Timing.logLine(
+                    "download ${item.fileName}: already queued, duplicate ignored"
+                )
+                return START_NOT_STICKY
+            }
+            activeKeys += item.fileName
+            if (installAfter) installRequests += item.fileName
+        }
         if (!running) {
             running = true
             startForegroundWith(notificationFor(item, 0, item.size, indeterminate = true))
@@ -55,11 +72,18 @@ class DownloadService : Service() {
                     broadcastProgress(item.fileName, copied, total, done = false, status = null)
                     updateNotification(item, copied, total)
                 }
-                if (installAfter && text.startsWith("ダウンロード完了")) {
+                val shouldInstall = synchronized(this) {
+                    installRequests.remove(item.fileName)
+                }
+                if (shouldInstall && text.startsWith("ダウンロード完了")) {
                     text = installDownloaded(item, text)
                 }
                 broadcastProgress(item.fileName, item.size, item.size, done = true, status = text)
             } finally {
+                synchronized(this) {
+                    activeKeys -= item.fileName
+                    installRequests -= item.fileName
+                }
                 jobFinished()
             }
         }
@@ -69,33 +93,19 @@ class DownloadService : Service() {
     /**
      * Install a just-downloaded item through this app's own
      * PackageInstaller flow (the auto_install automation path,
-     * v0.2.6). Runs only after [Store.runDownload] has verified the
-     * bytes; the file is re-hashed here as well, mirroring the
-     * in-app install button, so what is installed is checked at
-     * install time too. The outcome of the install itself (success,
-     * or a pending user confirmation) is reported by
-     * InstallReceiver, which overwrites the status set here.
+     * v0.2.6). The verified-install logic itself lives in
+     * [Store.installVerified], shared with the Wi-Fi auto-update
+     * job (v0.2.8).
      */
     private fun installDownloaded(item: ApkItem, downloadText: String): String {
-        val text = try {
-            if (!packageManager.canRequestPackageInstalls()) {
-                "ダウンロード完了しましたが、「不明なアプリのインストール」が未許可のためインストールを開始できませんでした: ${item.fileName}"
-            } else {
-                val expected = item.update?.sha256
-                val actual = Store.sha256Of(Store.downloadedFile(this, item.fileName))
-                if (expected != null && !expected.equals(actual, ignoreCase = true)) {
-                    "保存済みファイルの SHA-256 が現在のリリースと一致しないためインストールしません。期待 ${expected.take(12)}… / 実際 ${actual.take(12)}…: ${item.fileName}"
-                } else {
-                    Store.install(this, item)
-                    "インストール開始 (Apps Updater 経由): ${item.fileName}"
-                }
-            }
-        } catch (e: Exception) {
-            "インストール開始に失敗: ${e.javaClass.simpleName}: ${e.message}: ${item.fileName}"
-        }
-        Store.setStatus(this, item.fileName, text, Store.statusKeyFor(item))
+        val text = Store.installVerified(this, item)
         return if (text.startsWith("インストール開始")) text else "$downloadText\n$text"
     }
+
+    /** File names queued or downloading, and the subset asked to
+     *  install afterwards. Guarded by `this`. */
+    private val activeKeys = mutableSetOf<String>()
+    private val installRequests = mutableSetOf<String>()
 
     @Volatile private var activeJobs = 0
 

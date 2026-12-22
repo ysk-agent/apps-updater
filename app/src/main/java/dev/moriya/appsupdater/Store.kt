@@ -247,33 +247,12 @@ object Store {
     // one. All watched projects publish monotonic X.Y.Z names, so
     // ordering by name tuple is sound.
 
-    /** "0.1" -> [0, 1, 0]; null when the name is missing or any
-     *  part is non-numeric (the caller then makes no update
-     *  judgement for that row, like the old digest-only rows). */
-    fun versionTuple(name: String?): List<Long>? {
-        if (name.isNullOrBlank()) return null
-        val out = mutableListOf<Long>()
-        for (part in name.trim().split('.')) {
-            out.add(part.toLongOrNull() ?: return null)
-        }
-        while (out.size < 3) out.add(0L)
-        return out
-    }
+    /** See [Logic.versionTuple] (pure logic, unit-tested). */
+    fun versionTuple(name: String?): List<Long>? = Logic.versionTuple(name)
 
-    /** True when [latestName] is strictly newer than
-     *  [installedName]; false when equal or older; null when
-     *  either name is unparseable (no judgement). */
-    fun isUpdateAvailable(latestName: String?, installedName: String?): Boolean? {
-        val latest = versionTuple(latestName) ?: return null
-        val installed = versionTuple(installedName) ?: return null
-        val n = maxOf(latest.size, installed.size)
-        for (i in 0 until n) {
-            val l = latest.getOrElse(i) { 0L }
-            val v = installed.getOrElse(i) { 0L }
-            if (l != v) return l > v
-        }
-        return false
-    }
+    /** See [Logic.isUpdateAvailable] (pure logic, unit-tested). */
+    fun isUpdateAvailable(latestName: String?, installedName: String?): Boolean? =
+        Logic.isUpdateAvailable(latestName, installedName)
 
     // -- last-scan rows (stale-while-revalidate) -----------------------------
     //
@@ -410,8 +389,43 @@ object Store {
         }
     }
 
+    /** Outcome of one ranged fetch (v0.2.8). [RANGE_IGNORED]
+     *  means the server answered 200 to a Range request: its body
+     *  is the whole file, not the requested slice, so nothing was
+     *  written at the segment offset. The pre-v0.2.8 code wrote
+     *  that body at the offset and only then noticed the status,
+     *  corrupting the partial file it was trying to resume. */
+    private enum class RangeOutcome { OK, RANGE_IGNORED, FAILED }
+
+    /** Parse a Content-Range header ("bytes start-end/total").
+     *  Returns (start, end, totalOrNull), or null when absent or
+     *  unparseable. */
+    private fun parseContentRange(value: String?): Triple<Long, Long, Long?>? {
+        if (value == null) return null
+        val m = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""").matchEntire(value.trim()) ?: return null
+        return Triple(
+            m.groupValues[1].toLong(),
+            m.groupValues[2].toLong(),
+            m.groupValues[3].toLongOrNull()
+        )
+    }
+
+    /** True when a Content-Range header confirms exactly the
+     *  slice that was requested. A missing header is accepted
+     *  only when the status is 206 and the byte count also
+     *  matches (checked by the caller); a present-but-different
+     *  header is never accepted. */
+    private fun contentRangeMatches(
+        header: String?, start: Long, end: Long, total: Long
+    ): Boolean {
+        val parsed = parseContentRange(header) ?: return header == null
+        return parsed.first == start && parsed.second == end &&
+            (parsed.third == null || total <= 0 || parsed.third == total)
+    }
+
     /** Legacy stream for one item (HttpURLConnection), used only
-     *  when Cronet is unavailable on the device. */
+     *  when Cronet is unavailable on the device. Single-stream
+     *  fallback only: the caller truncates before writing. */
     private fun openItemStreamLegacy(context: Context, item: ApkItem): InputStream? {
         val url = item.downloadUrl ?: return null
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -431,13 +445,15 @@ object Store {
         return conn.inputStream
     }
 
-    /** Legacy segment fetch (HttpURLConnection, manual redirects
+    /** Legacy ranged fetch (HttpURLConnection, manual redirects
      *  re-carrying the Range header), used only when Cronet is
-     *  unavailable on the device. */
-    private fun fetchSegmentLegacy(
-        file: File, startUrl: String, start: Long, end: Long,
+     *  unavailable on the device. Writes at most the requested
+     *  slice, at its offset, and only after the 206 status and
+     *  Content-Range have been verified. */
+    private fun fetchRangeLegacy(
+        file: File, startUrl: String, start: Long, end: Long, total: Long,
         onChunk: (Int) -> Unit
-    ): Boolean {
+    ): RangeOutcome {
         var url = startUrl
         var redirects = 0
         while (true) {
@@ -455,11 +471,19 @@ object Store {
                 }
                 when (val code = conn.responseCode) {
                     in 300..399 -> {
-                        val location = conn.getHeaderField("Location") ?: return false
-                        if (++redirects > 5) return false
+                        val location = conn.getHeaderField("Location")
+                            ?: return RangeOutcome.FAILED
+                        if (++redirects > 5) return RangeOutcome.FAILED
                         url = URL(URL(url), location).toString()
                     }
+                    200 -> return RangeOutcome.RANGE_IGNORED
                     206 -> {
+                        if (!contentRangeMatches(
+                                conn.getHeaderField("Content-Range"), start, end, total
+                            )
+                        ) {
+                            return RangeOutcome.FAILED
+                        }
                         val want = end - start + 1
                         var got = 0L
                         RandomAccessFile(file, "rw").use { raf ->
@@ -476,32 +500,46 @@ object Store {
                                     onChunk(n)
                                 }
                             }
+                            raf.fd.sync()
                         }
-                        return got == want
+                        return if (got == want) RangeOutcome.OK else RangeOutcome.FAILED
                     }
-                    else -> return false
+                    else -> return RangeOutcome.FAILED
                 }
             } catch (e: Exception) {
-                return false
+                return RangeOutcome.FAILED
             } finally {
                 conn?.disconnect()
             }
         }
     }
 
+    /** Result of one Cronet GET: the HTTP status, and whether
+     *  the response was accepted by the caller's [accept] check
+     *  (a rejected response is cancelled before any body byte
+     *  reaches the sink). */
+    private data class CronetResult(val status: Int, val accepted: Boolean)
+
     /**
      * Perform one GET through Cronet, delivering body chunks to
      * [sink] in order on a single callback thread, blocking the
-     * caller until the request finishes. Returns the HTTP status
-     * code; throws on transport failure (including a [sink]
+     * caller until the request finishes. [accept] is consulted
+     * with the status and headers as soon as they arrive, before
+     * the body is read: returning false cancels the request and
+     * no byte is delivered. That ordering is what makes ranged
+     * resume safe — a 200 answer to a Range request is rejected
+     * before its whole-file body can be written at a segment
+     * offset. Throws on transport failure (including a [sink]
      * exception, which cancels the request).
      */
     private fun cronetGet(
         context: Context, url: String, range: String?,
+        accept: (Int, Map<String, List<String>>) -> Boolean = { _, _ -> true },
         sink: (ByteArray, Int) -> Unit
-    ): Int {
+    ): CronetResult {
         val latch = CountDownLatch(1)
         val status = AtomicLong(-1)
+        val accepted = AtomicBoolean(false)
         val failure = AtomicReference<Exception?>(null)
         val callback = object : UrlRequest.Callback() {
             override fun onRedirectReceived(
@@ -512,7 +550,19 @@ object Store {
 
             override fun onResponseStarted(request: UrlRequest, info: UrlResponseInfo) {
                 status.set(info.httpStatusCode.toLong())
-                request.read(ByteBuffer.allocateDirect(256 * 1024))
+                val ok = try {
+                    accept(info.httpStatusCode, info.allHeaders)
+                } catch (e: Exception) {
+                    failure.compareAndSet(null, e)
+                    false
+                }
+                accepted.set(ok)
+                if (ok) {
+                    request.read(ByteBuffer.allocateDirect(256 * 1024))
+                } else {
+                    request.cancel()
+                    latch.countDown()
+                }
             }
 
             override fun onReadCompleted(
@@ -542,7 +592,9 @@ object Store {
             override fun onFailed(
                 request: UrlRequest, info: UrlResponseInfo?, error: CronetException
             ) {
-                failure.compareAndSet(null, error)
+                // A failure after a deliberate rejection-cancel is
+                // not an error: the caller reads `accepted`.
+                if (accepted.get()) failure.compareAndSet(null, error)
                 latch.countDown()
             }
 
@@ -566,8 +618,73 @@ object Store {
             executor.shutdown()
         }
         failure.get()?.let { throw it }
-        return status.get().toInt()
+        return CronetResult(status.get().toInt(), accepted.get())
     }
+
+    /** Ranged fetch through Cronet: see [fetchRangeLegacy] for
+     *  the contract. The status/Content-Range check runs in
+     *  [cronetGet]'s accept step, before any byte is written. */
+    private fun fetchRangeCronet(
+        context: Context, file: File, url: String,
+        start: Long, end: Long, total: Long,
+        onChunk: (Int) -> Unit
+    ): RangeOutcome {
+        return try {
+            val want = end - start + 1
+            var got = 0L
+            var rangeIgnored = false
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.seek(start)
+                val result = cronetGet(
+                    context, url, "bytes=$start-$end",
+                    accept = { code, headers ->
+                        when {
+                            code == 200 -> {
+                                rangeIgnored = true
+                                false
+                            }
+                            code == 206 -> contentRangeMatches(
+                                headers.entries.firstOrNull {
+                                    it.key.equals("content-range", ignoreCase = true)
+                                }?.value?.firstOrNull(),
+                                start, end, total
+                            )
+                            else -> false
+                        }
+                    }
+                ) { bytes, n ->
+                    // Never write past the requested slice, even
+                    // if the server sends more than it promised.
+                    val room = want - got
+                    if (room > 0) {
+                        val write = minOf(n.toLong(), room).toInt()
+                        raf.write(bytes, 0, write)
+                        got += write
+                        onChunk(write)
+                    }
+                }
+                raf.fd.sync()
+                when {
+                    rangeIgnored -> RangeOutcome.RANGE_IGNORED
+                    result.accepted && got == want -> RangeOutcome.OK
+                    else -> RangeOutcome.FAILED
+                }
+            }
+        } catch (e: Exception) {
+            RangeOutcome.FAILED
+        }
+    }
+
+    private fun fetchRange(
+        context: Context, file: File, url: String,
+        start: Long, end: Long, total: Long,
+        onChunk: (Int) -> Unit
+    ): RangeOutcome =
+        if (cronetOrNull(context) == null) {
+            fetchRangeLegacy(file, url, start, end, total, onChunk)
+        } else {
+            fetchRangeCronet(context, file, url, start, end, total, onChunk)
+        }
 
     // -- package info -------------------------------------------------------
 
@@ -597,7 +714,21 @@ object Store {
 
     // -- download -----------------------------------------------------------
 
-    data class DownloadResult(val file: File, val sha256: String, val bytes: Long)
+    data class DownloadResult(
+        val file: File,
+        val sha256: String,
+        val bytes: Long,
+        /** True when a previously completed file already matched
+         *  the offered size/digest and nothing was fetched. */
+        val alreadyDownloaded: Boolean = false,
+        /** Bytes that were already stored when this run started
+         *  (resumed partial download). */
+        val resumedBytes: Long = 0,
+        /** The APK is complete and verified in internal storage,
+         *  but publishing the copy into Download/ failed. The
+         *  next run republishes locally without re-downloading. */
+        val publishFailed: Boolean = false
+    )
 
     /** The streamed bytes do not match the release asset's
      *  SHA-256 digest. Carries what actually arrived so the UI can
@@ -610,6 +741,15 @@ object Store {
         val archiveVersionName: String?,
         val archiveVersionCode: Long?
     ) : Exception("SHA-256 mismatch")
+
+    /** A download stopped partway (network failure after
+     *  retries). The partial file and its resume record are kept,
+     *  so the next attempt continues from [received] bytes
+     *  instead of starting over. */
+    class DownloadIncompleteException(
+        val received: Long,
+        val total: Long
+    ) : Exception("download incomplete: $received/$total")
 
     fun sha256Of(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -624,228 +764,491 @@ object Store {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Stream the release asset into internal storage (the app's
-     * dedicated downloads directory — the single APK storage
-     * location since v0.2.0), computing SHA-256 on the way, then
-     * publish the same bytes into the public Downloads folder via
-     * MediaStore so that `adb shell pm install` can install exactly
-     * this file without any further transfer.
-     *
-     * When the release record carries a SHA-256 digest and the
-     * streamed bytes do not match it, the downloaded file is
-     * deleted again and
-     * [ShaMismatchException] is thrown: a mismatched file must never
-     * stay behind in installable form. (Lesson carried over from
-     * the Drive era: a stale file left in place after a reported
-     * mismatch could later be installed as if it were the update.)
-     */
-    // -- parallel (segmented) download --------------------------------------
+    /** The digest the offered artifact must match: the release
+     *  asset's SHA-256 from the GitHub API, carried both as the
+     *  item's assetDigest and as its update.sha256 (synthesized
+     *  from the same record). */
+    private fun expectedSha(item: ApkItem): String? =
+        item.update?.sha256 ?: item.assetDigest
+
+    private fun shaMatches(item: ApkItem, sha: String): Boolean {
+        val expected = expectedSha(item)
+        val asset = item.assetDigest
+        return (expected == null || expected.equals(sha, ignoreCase = true)) &&
+            (asset == null || asset.equals(sha, ignoreCase = true))
+    }
+
+    // -- resumable segmented download (v0.2.8) --------------------------
     //
-    // The scan was parallelised in v0.2.0, but the asset download
-    // itself stayed single-stream until v0.2.3, when it was split
-    // into Range segments fetched on several connections at once
-    // (the asset host answers Range requests — the package probe
-    // in PackageProbe relies on exactly that). Parallelism alone
-    // did not raise the plateau on the user's device (see the
-    // downloadClient note: the transport stack was the limit, not
-    // the flow count), but segments stay: they cost nothing when
-    // the transport is healthy and they localise retries. Any
-    // failure in the parallel path (no Range support, a short or
-    // failed segment) falls back to the single stream, so a server
-    // quirk can never make a download impossible, only slower.
-    // The SHA-256 check afterwards is unchanged and covers the
-    // reassembled bytes either way.
+    // Until v0.2.7 a download kept no resume state: the parallel
+    // path truncated the .part file to full length at start, any
+    // segment failure fell back to a single stream that truncated
+    // it to zero, and a completed file was never checked before
+    // downloading again — so a bad connection meant starting over,
+    // and so did tapping download after a completed transfer (or
+    // after only the Download/ publish step had failed).
+    //
+    // Now the file is split into fixed 2 MiB segments (Logic),
+    // fetched up to 8 at a time as Range requests, and a small
+    // JSON record next to the .part file tracks how many bytes of
+    // each segment are stored. The record is keyed to the exact
+    // artifact (project, file name, size, expected digest): if a
+    // newer release changes any of those, the partial is discarded
+    // instead of resumed into the wrong bytes. A segment resumes
+    // from its stored offset, not from its start. Verification
+    // happens on the .part file; only verified bytes are promoted
+    // over the previous completed file, so a mismatched or
+    // interrupted re-download can no longer destroy a good copy.
+    // A server that ignores Range (200 instead of 206) is detected
+    // before any byte is written and falls back to a single
+    // stream; if that stream is interrupted, its contiguous prefix
+    // is recorded as resume state for the next attempt.
 
-    private const val PARALLEL_MIN_BYTES = 4L * 1024 * 1024
-    private const val PARALLEL_MAX_SEGMENTS = 8
-    private const val PARALLEL_TARGET_SEGMENT = 2L * 1024 * 1024
+    private const val MAX_SEGMENT_ATTEMPTS = 3
 
-    /** Number of segments for [total] bytes, or 0 when the file is
-     *  too small for parallel fetching to pay off. */
-    private fun parallelSegments(total: Long): Int {
-        if (total < PARALLEL_MIN_BYTES) return 0
-        val bySize = (total + PARALLEL_TARGET_SEGMENT - 1) / PARALLEL_TARGET_SEGMENT
-        return bySize.coerceIn(2, PARALLEL_MAX_SEGMENTS.toLong()).toInt()
-    }
+    private val downloadLocks = mutableMapOf<String, Any>()
+    private val resumeMetaLock = Any()
 
-    /**
-     * Fetch one byte range [start, end] of [url] into [file] at
-     * offset [start] through Cronet (redirects are followed by
-     * the callback, re-carrying the Range header). Returns false
-     * when the server answers 200 instead of 206 (Range ignored)
-     * or the segment arrives short — the caller then falls back.
-     */
-    private fun fetchSegment(
-        context: Context, file: File, url: String, start: Long, end: Long,
-        onChunk: (Int) -> Unit
-    ): Boolean {
-        if (cronetOrNull(context) == null) {
-            return fetchSegmentLegacy(file, url, start, end, onChunk)
-        }
+    private fun downloadLockFor(fileName: String): Any =
+        synchronized(downloadLocks) { downloadLocks.getOrPut(fileName) { Any() } }
+
+    private fun partFile(context: Context, fileName: String): File =
+        File(File(context.filesDir, "downloads").apply { mkdirs() }, "$fileName.part")
+
+    private fun resumeMetaFile(context: Context, fileName: String): File =
+        File(File(context.filesDir, "downloads").apply { mkdirs() }, "$fileName.part.meta")
+
+    /** Load and validate the resume record for [item]. Returns
+     *  the per-segment received counts, or null when there is no
+     *  usable partial (none recorded, a different artifact, or a
+     *  .part file whose length does not match the record). */
+    private fun loadResume(
+        context: Context, item: ApkItem, part: File, meta: File
+    ): LongArray? {
         return try {
-            var got = 0L
-            RandomAccessFile(file, "rw").use { raf ->
-                raf.seek(start)
-                val code = cronetGet(context, url, "bytes=$start-$end") { bytes, n ->
-                    raf.write(bytes, 0, n)
-                    got += n
-                    onChunk(n)
-                }
-                code == 206 && got == end - start + 1
+            if (!part.exists() || !meta.exists()) return null
+            if (part.length() != item.size) return null
+            val o = JSONObject(meta.readText())
+            if (o.optString("project") != item.project) return null
+            if (o.optString("fileName") != item.fileName) return null
+            if (o.optLong("size", -1L) != item.size) return null
+            if (o.optLong("segmentBytes", -1L) != Logic.SEGMENT_BYTES) return null
+            val recordedSha = if (o.isNull("sha256")) null
+                else o.optString("sha256").ifEmpty { null }
+            val expected = expectedSha(item)
+            val shaOk = when {
+                recordedSha == null && expected == null -> true
+                recordedSha != null && expected != null ->
+                    recordedSha.equals(expected, ignoreCase = true)
+                else -> false
             }
+            if (!shaOk) return null
+            val arr = o.optJSONArray("received") ?: return null
+            val count = Logic.segmentCount(item.size)
+            if (arr.length() != count) return null
+            val received = LongArray(count)
+            for (i in 0 until count) {
+                val v = arr.optLong(i, -1L)
+                if (v < 0 || v > Logic.segmentLength(item.size, i)) return null
+                received[i] = v
+            }
+            received
         } catch (e: Exception) {
-            false
+            null
         }
     }
 
-    /**
-     * Download [item] into [tmp] as parallel Range segments.
-     * Returns the total byte count on success, or null when the
-     * parallel path does not apply or any segment failed (the
-     * caller then retries single-stream; [tmp] may hold partial
-     * bytes and is truncated by that retry).
-     */
-    private fun downloadParallel(
-        context: Context, tmp: File, item: ApkItem, onProgress: (Long, Long) -> Unit
-    ): Long? {
-        val total = item.size
-        val url = item.downloadUrl ?: return null
-        val segments = parallelSegments(total)
-        if (segments == 0) return null
-        val started = Timing.now()
-        RandomAccessFile(tmp, "rw").use { it.setLength(total) }
-        val progress = AtomicLong(0)
-        val failed = AtomicBoolean(false)
-        val firstError = AtomicReference<String?>(null)
-        val progressLock = Any()
-        val segSize = (total + segments - 1) / segments
-        val pool = Executors.newFixedThreadPool(segments)
-        try {
-            val futures = (0 until segments).map { i ->
-                val start = i * segSize
-                val end = minOf(start + segSize, total) - 1
-                pool.submit<Boolean> {
-                    val ok = fetchSegment(context, tmp, url, start, end) { n ->
-                        val now = progress.addAndGet(n.toLong())
-                        synchronized(progressLock) { onProgress(now, total) }
-                    }
-                    if (!ok) {
-                        failed.set(true)
-                        firstError.compareAndSet(null, "segment $i ($start-$end)")
-                    }
-                    ok
+    /** Persist the resume record atomically (write-then-rename),
+     *  so a process death mid-write cannot leave a torn record. */
+    private fun saveResume(meta: File, item: ApkItem, received: LongArray) {
+        synchronized(resumeMetaLock) {
+            try {
+                val arr = JSONArray()
+                for (v in received) arr.put(v)
+                val o = JSONObject()
+                    .put("project", item.project)
+                    .put("fileName", item.fileName)
+                    .put("size", item.size)
+                    .put("segmentBytes", Logic.SEGMENT_BYTES)
+                    .put("sha256", expectedSha(item) ?: JSONObject.NULL)
+                    .put("received", arr)
+                    .put("updatedAt", System.currentTimeMillis())
+                val tmp = File(meta.parentFile, meta.name + ".tmp")
+                tmp.writeText(o.toString())
+                if (!tmp.renameTo(meta)) {
+                    tmp.copyTo(meta, overwrite = true)
+                    tmp.delete()
                 }
+            } catch (e: Exception) {
+                // Losing the record costs a restart from zero on
+                // the next attempt, never correctness: the final
+                // SHA-256 check still gates promotion.
+                Timing.logLine("resume record save failed for ${item.fileName}: ${e.javaClass.simpleName}")
             }
-            futures.forEach { it.get() }
-        } catch (e: Exception) {
-            failed.set(true)
-            firstError.compareAndSet(null, e.javaClass.simpleName)
-        } finally {
-            pool.shutdownNow()
         }
-        val ms = Timing.now() - started
-        if (failed.get() || progress.get() != total) {
+    }
+
+    private fun discardPartial(part: File, meta: File) {
+        try { part.delete() } catch (e: Exception) { }
+        try { meta.delete() } catch (e: Exception) { }
+    }
+
+    /**
+     * Download [item] into internal storage, resuming any partial
+     * download of the same artifact, and publish the verified
+     * bytes into the public Downloads folder via MediaStore so
+     * that `adb shell pm install` can install exactly this file.
+     *
+     * When the completed file already matches the offered size
+     * and digest, nothing is fetched at all. When the release
+     * record carries a SHA-256 digest and the fetched bytes do
+     * not match it, the partial file is deleted and
+     * [ShaMismatchException] is thrown; the previous completed
+     * file, if any, is left untouched. When the transfer stops
+     * partway, [DownloadIncompleteException] is thrown and the
+     * partial file is kept for the next attempt.
+     */
+    fun download(
+        context: Context, item: ApkItem, onProgress: (Long, Long) -> Unit
+    ): DownloadResult =
+        // One transfer per file name at a time, whoever asks
+        // (manual tap, adb auto flow, Wi-Fi auto-update): two
+        // writers on one .part file would corrupt the resume
+        // record's meaning. Different files may still proceed.
+        synchronized(downloadLockFor(item.fileName)) {
+            downloadLocked(context, item, onProgress)
+        }
+
+    private fun downloadLocked(
+        context: Context, item: ApkItem, onProgress: (Long, Long) -> Unit
+    ): DownloadResult {
+        val target = downloadedFile(context, item.fileName)
+        val part = partFile(context, item.fileName)
+        val meta = resumeMetaFile(context, item.fileName)
+
+        // Completed-file check first: no network when the bytes
+        // on disk already are the offered artifact. This is the
+        // fix for "download finished, then it started again from
+        // zero" — a re-tap, a duplicated queue entry, or a retry
+        // after only the Download/ publish failed all land here.
+        if (target.exists() && (item.size <= 0 || target.length() == item.size)) {
+            val actualSha = sha256Of(target)
+            val recorded = downloadedSha(context, item.fileName)
+            val trusted = when {
+                expectedSha(item) != null -> shaMatches(item, actualSha)
+                recorded != null -> recorded.equals(actualSha, ignoreCase = true)
+                else -> false
+            }
+            if (trusted) {
+                Timing.logLine(
+                    "download ${item.fileName}: already complete, no network (${target.length()} B)"
+                )
+                onProgress(target.length(), maxOf(item.size, target.length()))
+                return finishDownload(
+                    context, item, target, target, actualSha,
+                    target.length(), resumedBytes = 0, alreadyDownloaded = true
+                )
+            }
+        }
+
+        if (item.size <= 0) {
+            // Unknown size: no segmentation geometry, so no
+            // resume state. GitHub assets always carry a size;
+            // this is only a defensive path.
+            discardPartial(part, meta)
+            return downloadSingleStream(context, item, part, target, meta, onProgress)
+        }
+        val url = item.downloadUrl
+            ?: throw IllegalStateException("APK を開けませんでした")
+
+        val segments = Logic.segmentCount(item.size)
+        var received = loadResume(context, item, part, meta)
+        if (received == null) {
+            discardPartial(part, meta)
+            received = LongArray(segments)
+            RandomAccessFile(part, "rw").use { it.setLength(item.size) }
+            saveResume(meta, item, received)
+        }
+        var initial = Logic.storedBytes(item.size, received.toList())
+
+        // A partial that already covers the whole file (the
+        // process died between the last byte and promotion)
+        // needs no network either — verify and promote, or
+        // discard and fetch fresh if the bytes are wrong.
+        if (Logic.isComplete(item.size, received.toList())) {
+            val sha = sha256Of(part)
+            if (shaMatches(item, sha)) {
+                Timing.logLine(
+                    "download ${item.fileName}: partial already complete, no network"
+                )
+                onProgress(item.size, item.size)
+                return finishDownload(
+                    context, item, part, target, sha, item.size,
+                    resumedBytes = initial, alreadyDownloaded = false
+                )
+            }
             Timing.logLine(
-                "download ${item.fileName}: parallel segments=$segments failed " +
-                    "(${firstError.get()}, ${progress.get()}/$total B, ${ms}ms); falling back to single stream"
+                "download ${item.fileName}: complete partial failed SHA-256, discarding"
             )
-            return null
+            discardPartial(part, meta)
+            received = LongArray(segments)
+            RandomAccessFile(part, "rw").use { it.setLength(item.size) }
+            saveResume(meta, item, received)
+            initial = 0
+        }
+
+        onProgress(initial, item.size)
+        val started = Timing.now()
+        val progress = AtomicLong(initial)
+        val progressLock = Any()
+        val receivedLock = Any()
+        val rangeIgnored = AtomicBoolean(false)
+        val lastSave = AtomicLong(0)
+        fun persist(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastSave.get() < 1_000) return
+            lastSave.set(now)
+            val snapshot = synchronized(receivedLock) { received.copyOf() }
+            saveResume(meta, item, snapshot)
+        }
+
+        val pending = (0 until segments).filter { i ->
+            Logic.missingRange(item.size, i, received[i]) != null
+        }
+        if (pending.isNotEmpty()) {
+            val pool = Executors.newFixedThreadPool(
+                minOf(Logic.MAX_PARALLEL_SEGMENTS, pending.size)
+            )
+            try {
+                val futures = pending.map { i ->
+                    pool.submit<Boolean> {
+                        var ok = false
+                        for (attempt in 1..MAX_SEGMENT_ATTEMPTS) {
+                            val range = synchronized(receivedLock) {
+                                Logic.missingRange(item.size, i, received[i])
+                            }
+                            if (range == null) {
+                                ok = true
+                                break
+                            }
+                            val outcome = fetchRange(
+                                context, part, url, range.first, range.last, item.size
+                            ) { n ->
+                                synchronized(receivedLock) { received[i] += n }
+                                val now = progress.addAndGet(n.toLong())
+                                synchronized(progressLock) { onProgress(now, item.size) }
+                                persist(force = false)
+                            }
+                            when (outcome) {
+                                RangeOutcome.OK -> { ok = true; break }
+                                RangeOutcome.RANGE_IGNORED -> {
+                                    rangeIgnored.set(true)
+                                    break
+                                }
+                                RangeOutcome.FAILED -> {
+                                    if (attempt < MAX_SEGMENT_ATTEMPTS) {
+                                        try {
+                                            Thread.sleep(1_000L shl (attempt - 1))
+                                        } catch (e: InterruptedException) {
+                                            Thread.currentThread().interrupt()
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        persist(force = true)
+                        ok
+                    }
+                }
+                futures.forEach { it.get() }
+            } finally {
+                pool.shutdownNow()
+            }
+        }
+        persist(force = true)
+        val stored = Logic.storedBytes(item.size, received.toList())
+        val ms = Timing.now() - started
+
+        if (rangeIgnored.get()) {
+            // The server does not honour Range, so neither
+            // segmentation nor resume can work against it. The
+            // single stream is the only route; it records its
+            // own prefix as resume state if it is interrupted.
+            Timing.logLine(
+                "download ${item.fileName}: Range ignored by server, single-stream fallback"
+            )
+            discardPartial(part, meta)
+            return downloadSingleStream(context, item, part, target, meta, onProgress)
+        }
+        if (!Logic.isComplete(item.size, received.toList())) {
+            Timing.logLine(
+                "download ${item.fileName}: incomplete $stored/${item.size} B " +
+                    "(${ms}ms, resumed from $initial B); partial kept"
+            )
+            throw DownloadIncompleteException(stored, item.size)
+        }
+
+        val sha = sha256Of(part)
+        if (!shaMatches(item, sha)) {
+            val archive = archiveInfo(context, part)
+            discardPartial(part, meta)
+            throw ShaMismatchException(
+                expectedSha(item) ?: item.assetDigest ?: "",
+                sha, item.size,
+                archive?.packageName, archive?.versionName, archive?.longVersionCode
+            )
         }
         Timing.logLine(
-            "download ${item.fileName}: parallel segments=$segments ok ($total B, ${ms}ms)"
+            "download ${item.fileName}: parallel segments=$segments ok " +
+                "(${item.size} B, ${ms}ms, resumed from $initial B)"
         )
-        return total
+        return finishDownload(
+            context, item, part, target, sha, item.size,
+            resumedBytes = initial, alreadyDownloaded = false
+        )
     }
 
-    fun download(context: Context, item: ApkItem, onProgress: (Long, Long) -> Unit): DownloadResult {
-        val target = downloadedFile(context, item.fileName)
-        val tmp = File(target.parentFile, item.fileName + ".part")
+    /** Single-stream download into [part], used when the size is
+     *  unknown or the server ignores Range. An interrupted stream
+     *  of a known-size file leaves its contiguous prefix recorded
+     *  as resume state, so the next attempt can Range-resume it
+     *  if the server allows. */
+    private fun downloadSingleStream(
+        context: Context, item: ApkItem, part: File, target: File, meta: File,
+        onProgress: (Long, Long) -> Unit
+    ): DownloadResult {
+        val url = item.downloadUrl
+            ?: throw IllegalStateException("APK を開けませんでした")
+        val digest = MessageDigest.getInstance("SHA-256")
         var copied = 0L
-        var sha: String
-        val parallelBytes = downloadParallel(context, tmp, item, onProgress)
-        if (parallelBytes != null) {
-            copied = parallelBytes
-            // Segments were written by offset, so no digest could
-            // be accumulated in order on the way; hash the
-            // reassembled file (a local read, far faster than the
-            // network path it replaces).
-            sha = sha256Of(tmp)
-        } else if (cronetOrNull(context) == null) {
-            val digest = MessageDigest.getInstance("SHA-256")
-            openItemStreamLegacy(context, item)?.use { input ->
-                tmp.outputStream().use { output ->
-                    val buf = ByteArray(256 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        output.write(buf, 0, n)
-                        digest.update(buf, 0, n)
-                        copied += n
-                        onProgress(copied, item.size)
-                    }
-                }
-            } ?: throw IllegalStateException("APK を開けませんでした")
-            sha = digest.digest().joinToString("") { "%02x".format(it) }
-        } else {
-            val url = item.downloadUrl
-                ?: throw IllegalStateException("APK を開けませんでした")
-            val digest = MessageDigest.getInstance("SHA-256")
-            tmp.outputStream().use { output ->
-                val code = cronetGet(context, url, null) { bytes, n ->
+        try {
+            part.outputStream().use { output ->
+                val sink: (ByteArray, Int) -> Unit = { bytes, n ->
                     output.write(bytes, 0, n)
                     digest.update(bytes, 0, n)
                     copied += n
                     onProgress(copied, item.size)
                 }
-                if (code !in 200..299) {
-                    throw IllegalStateException("GitHub から取得できませんでした (HTTP $code)")
+                if (cronetOrNull(context) == null) {
+                    openItemStreamLegacy(context, item)?.use { input ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            sink(buf, n)
+                        }
+                    } ?: throw IllegalStateException("APK を開けませんでした")
+                } else {
+                    val result = cronetGet(
+                        context, url, null,
+                        accept = { code, _ -> code == 200 }
+                    ) { bytes, n -> sink(bytes, n) }
+                    if (!result.accepted) {
+                        throw IllegalStateException(
+                            "GitHub から取得できませんでした (HTTP ${result.status})"
+                        )
+                    }
                 }
             }
-            sha = digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            if (item.size > 0 && copied in 1 until item.size) {
+                // Keep the prefix as resume state: extend the
+                // .part to full length (the recorded geometry
+                // expects it) and record the contiguous prefix.
+                try {
+                    RandomAccessFile(part, "rw").use { it.setLength(item.size) }
+                    saveResume(
+                        meta, item,
+                        Logic.prefixReceived(item.size, copied).toLongArray()
+                    )
+                } catch (ignored: Exception) {
+                    discardPartial(part, meta)
+                }
+                throw DownloadIncompleteException(copied, item.size)
+            }
+            discardPartial(part, meta)
+            throw e
         }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
+        if (item.size > 0 && copied != item.size) {
+            if (copied in 1 until item.size) {
+                try {
+                    RandomAccessFile(part, "rw").use { it.setLength(item.size) }
+                    saveResume(
+                        meta, item,
+                        Logic.prefixReceived(item.size, copied).toLongArray()
+                    )
+                } catch (ignored: Exception) {
+                    discardPartial(part, meta)
+                }
+                throw DownloadIncompleteException(copied, item.size)
+            }
+            discardPartial(part, meta)
+            throw IllegalStateException(
+                "サイズが一致しません: 期待 ${item.size} / 実際 $copied"
+            )
         }
-        // The expectation is the release asset's digest from the
-        // GitHub API; it is carried both as the item's assetDigest
-        // and as its update.sha256 (synthesized from the same
-        // record), and either statement disagreeing with the
-        // streamed bytes is a mismatch.
-        val expected = item.update?.sha256 ?: item.assetDigest
-        val assetExpected = item.assetDigest
-        val mismatchExpected = when {
-            expected != null && !expected.equals(sha, ignoreCase = true) -> expected
-            assetExpected != null && !assetExpected.equals(sha, ignoreCase = true) -> assetExpected
-            else -> null
-        }
-        if (mismatchExpected != null) {
-            val archive = archiveInfo(context, target)
-            target.delete()
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!shaMatches(item, sha)) {
+            val archive = archiveInfo(context, part)
+            discardPartial(part, meta)
             throw ShaMismatchException(
-                mismatchExpected, sha, copied,
+                expectedSha(item) ?: item.assetDigest ?: "",
+                sha, copied,
                 archive?.packageName, archive?.versionName, archive?.longVersionCode
             )
         }
-        publishToDownloads(context, target, item.fileName)
-        writeDoneMarker(context, item, sha, copied)
-        return DownloadResult(target, sha, copied)
+        return finishDownload(
+            context, item, part, target, sha, copied,
+            resumedBytes = 0, alreadyDownloaded = false
+        )
+    }
+
+    /** Promote verified bytes to the completed file (unless they
+     *  already are it), clear resume state, and publish the
+     *  Download/ copy + done marker. A publish failure does not
+     *  fail the download: the verified file stays in internal
+     *  storage and the next run republishes without fetching. */
+    private fun finishDownload(
+        context: Context, item: ApkItem, source: File, target: File,
+        sha: String, bytes: Long, resumedBytes: Long, alreadyDownloaded: Boolean
+    ): DownloadResult {
+        if (source.absolutePath != target.absolutePath) {
+            if (target.exists()) target.delete()
+            if (!source.renameTo(target)) {
+                source.copyTo(target, overwrite = true)
+                source.delete()
+            }
+        }
+        try { resumeMetaFile(context, item.fileName).delete() } catch (e: Exception) { }
+        var publishFailed = false
+        try {
+            publishToDownloads(context, target, item.fileName)
+            writeDoneMarker(context, item, sha, bytes)
+        } catch (e: Exception) {
+            publishFailed = true
+            Timing.logLine(
+                "download ${item.fileName}: publish to Download/ failed " +
+                    "(${e.javaClass.simpleName}); verified file kept internally"
+            )
+        }
+        return DownloadResult(
+            target, sha, bytes,
+            alreadyDownloaded = alreadyDownloaded,
+            resumedBytes = resumedBytes,
+            publishFailed = publishFailed
+        )
     }
 
     /**
      * Download one item end to end and compose + persist the
      * status text the UI shows for the outcome. Used by
-     * DownloadService (the foreground service that owns transfers
-     * since v0.1.9); the activity no longer downloads on its own
-     * threads, because a backgrounded activity's process can have
-     * its sockets aborted mid-transfer — observed on a real device
-     * with "SocketException: Software caused connection abort"
-     * while pulling a 28 MB release asset.
-     *
-     * Returns the same text it persisted, so callers can broadcast
-     * it to a listening activity.
+     * DownloadService (manual and adb-triggered downloads) and by
+     * the Wi-Fi auto-update job. Returns the same text it
+     * persisted, so callers can broadcast it. Success texts start
+     * with "ダウンロード完了" — DownloadService's install-after
+     * check relies on that prefix, including for the
+     * already-downloaded case.
      */
     fun runDownload(
         context: Context,
@@ -859,18 +1262,34 @@ object Store {
             val archiveText = archive?.let {
                 " / ${it.packageName} ${it.versionName} (code ${it.longVersionCode})"
             } ?: ""
-            if (item.update?.sha256 != null) {
-                "ダウンロード完了・SHA-256 一致$archiveText\n" +
-                    "adb: $DOWNLOADS_ABS_DIR/${item.fileName}"
-            } else {
-                "ダウンロード完了（照合用の sha256 が無いため未照合）$archiveText\n" +
-                    "adb: $DOWNLOADS_ABS_DIR/${item.fileName}"
+            val base = when {
+                result.alreadyDownloaded ->
+                    "ダウンロード完了（既存ファイルのため再取得なし）"
+                item.update?.sha256 != null -> "ダウンロード完了・SHA-256 一致"
+                else -> "ダウンロード完了（照合用の sha256 が無いため未照合）"
             }
+            val resumedText = if (!result.alreadyDownloaded && result.resumedBytes > 0) {
+                " / ${result.resumedBytes} B から再開"
+            } else {
+                ""
+            }
+            val publishText = if (result.publishFailed) {
+                "\nDownload フォルダへの公開に失敗しました" +
+                    "（次回、再取得なしで公開のみ再試行します）"
+            } else {
+                ""
+            }
+            "$base$archiveText$resumedText\n" +
+                "adb: $DOWNLOADS_ABS_DIR/${item.fileName}$publishText"
+        } catch (e: DownloadIncompleteException) {
+            "ダウンロード中断: ${e.received}/${e.total} B を保存済みです。" +
+                "次回は続きから再開します: ${item.fileName}"
         } catch (e: ShaMismatchException) {
-            // Name what actually arrived: the archive identity makes
-            // a wrong-bytes download visible instead of a bare
-            // "mismatch". The mismatched file itself was already
-            // deleted by download(), so it cannot be installed later.
+            // Name what actually arrived: the archive identity
+            // makes a wrong-bytes download visible instead of a
+            // bare "mismatch". The mismatched partial was already
+            // deleted by download(); a previous completed file is
+            // preserved and remains installable.
             val sb = StringBuilder(
                 "SHA-256 不一致のため破棄しました。期待 ${e.expected.take(12)}… / 実際 ${e.actual.take(12)}…"
             )
@@ -881,9 +1300,46 @@ object Store {
             if (expSize != null && expSize != e.bytes) {
                 sb.append("\nサイズも不一致: 期待 $expSize / 実際 ${e.bytes}")
             }
+            if (downloadedFile(context, item.fileName).exists()) {
+                sb.append("\n前回の完了ファイルは保持されています")
+            }
             sb.toString()
         } catch (e: Exception) {
             "ダウンロード失敗: ${e.javaClass.simpleName}: ${e.message}"
+        }
+        setStatus(context, item.fileName, text, statusKeyFor(item))
+        return text
+    }
+
+    /**
+     * Install a downloaded item through this app's own
+     * PackageInstaller flow, re-hashing the stored file against
+     * the offered digest at install time. Shared by
+     * DownloadService's auto_install path and the Wi-Fi
+     * auto-update job. Persists and returns the status text; the
+     * install outcome itself (success, or a pending user
+     * confirmation) is reported by InstallReceiver, which
+     * overwrites the status set here.
+     */
+    fun installVerified(context: Context, item: ApkItem): String {
+        val text = try {
+            if (!context.packageManager.canRequestPackageInstalls()) {
+                "ダウンロード完了しましたが、「不明なアプリのインストール」が未許可のため" +
+                    "インストールを開始できませんでした: ${item.fileName}"
+            } else {
+                val expected = expectedSha(item)
+                val actual = sha256Of(downloadedFile(context, item.fileName))
+                if (expected != null && !expected.equals(actual, ignoreCase = true)) {
+                    "保存済みファイルの SHA-256 が現在のリリースと一致しないため" +
+                        "インストールしません。期待 ${expected.take(12)}… / " +
+                        "実際 ${actual.take(12)}…: ${item.fileName}"
+                } else {
+                    install(context, item)
+                    "インストール開始 (Apps Updater 経由): ${item.fileName}"
+                }
+            }
+        } catch (e: Exception) {
+            "インストール開始に失敗: ${e.javaClass.simpleName}: ${e.message}: ${item.fileName}"
         }
         setStatus(context, item.fileName, text, statusKeyFor(item))
         return text

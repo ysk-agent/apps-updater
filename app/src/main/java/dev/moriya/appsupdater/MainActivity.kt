@@ -53,6 +53,8 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
 
     private lateinit var permView: TextView
+    private lateinit var autoView: TextView
+    private lateinit var autoButton: Button
     private lateinit var timingView: TextView
     private lateinit var confirmButton: Button
     private lateinit var itemsContainer: LinearLayout
@@ -93,6 +95,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         readAutoExtras(intent)
         maybeRunTestDownload(intent)
+        maybeRunTestAutoUpdate(intent)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -132,6 +135,22 @@ class MainActivity : Activity() {
             setOnClickListener { showTokenDialog() }
         })
         root.addView(buttons)
+
+        // Wi-Fi auto-update (v0.2.8): status line plus toggle.
+        // Arming the job here (as well as on boot / self-replace)
+        // means simply opening the app once after installing this
+        // version is enough to start the cycle.
+        autoView = TextView(this).apply { textSize = 13f }
+        root.addView(autoView)
+        autoButton = Button(this).apply {
+            setOnClickListener {
+                AutoUpdate.setEnabled(this@MainActivity, !AutoUpdate.isEnabled(this@MainActivity))
+                refreshAutoUi()
+            }
+        }
+        root.addView(autoButton)
+        AutoUpdate.ensureScheduled(this)
+        refreshAutoUi()
 
         confirmButton = Button(this).apply {
             text = "インストール確認を開く"
@@ -201,6 +220,7 @@ class MainActivity : Activity() {
         setIntent(intent)
         readAutoExtras(intent)
         maybeRunTestDownload(intent)
+        maybeRunTestAutoUpdate(intent)
         autoConsumed = false
         refresh()
     }
@@ -208,6 +228,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         updateHeader()
+        if (::autoView.isInitialized) refreshAutoUi()
         // Keep the persisted scan-timing summary visible.
         Timing.lastSummary(this)?.let { timingView.text = it }
         // Reflect install outcomes recorded by InstallReceiver while
@@ -220,6 +241,36 @@ class MainActivity : Activity() {
         }
         confirmButton.visibility =
             if (AppState.pendingConfirmIntent != null) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshAutoUi() {
+        if (!::autoView.isInitialized || !::autoButton.isInitialized) return
+        autoView.text = AutoUpdate.statusLine(this)
+        autoButton.text = if (AutoUpdate.isEnabled(this)) {
+            "Wi-Fi自動更新を無効にする"
+        } else {
+            "Wi-Fi自動更新を有効にする"
+        }
+    }
+
+    /**
+     * CI test hook (debug builds only): `--ez test_auto_update true`
+     * runs one Wi-Fi auto-update pass with the Wi-Fi route check
+     * forced, because the emulator's network is not Wi-Fi. The
+     * scan, candidate selection, and scheduling under test are the
+     * real ones. Gated on FLAG_DEBUGGABLE like the download hook.
+     */
+    private fun maybeRunTestAutoUpdate(intent: Intent?) {
+        intent ?: return
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            return
+        }
+        if (!intent.getBooleanExtra("test_auto_update", false)) return
+        thread(name = "test-auto-update", isDaemon = true) {
+            val summary = AutoUpdate.runOnce(this, forceWifi = true)
+            Timing.logLine("auto update test hook: $summary")
+            runOnUiThread { refreshAutoUi() }
+        }
     }
 
     private fun readAutoExtras(intent: Intent?) {

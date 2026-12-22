@@ -136,7 +136,8 @@ TEST_SIZE=$(stat -c%s ci-test-assets/ci-test.apk)
 # http.server ignores Range and would send the app down its
 # single-stream fallback, leaving the v0.2.3 parallel path
 # unexercised. The 8 MiB payload is fetched as 4 segments.
-python3 ci/range_server.py 8123 ci-test-assets >/dev/null 2>&1 &
+rm -f ci-requests.log
+python3 ci/range_server.py 8123 ci-test-assets ci-requests.log >/dev/null 2>&1 &
 HTTP_PID=$!
 sleep 1
 
@@ -199,6 +200,139 @@ if adb shell run-as $PKG cat shared_prefs/appsupdater-prefs.xml 2>/dev/null | gr
 else
   note_fail "no status recorded for the mismatched download"
 fi
+# --- Completed-file re-run fetches nothing (v0.2.8) ---------------
+# Re-triggering a download whose file already matches the offered
+# size/digest must not touch the network at all. The request log
+# is the evidence: its ci-test.apk line count must not move.
+REQ_BEFORE=$(grep -c "GET ci-test.apk " ci-requests.log || true)
+adb shell am start -n $PKG/.MainActivity \
+  --es test_file ci-test.apk \
+  --es test_url http://10.0.2.2:8123/ci-test.apk \
+  --es test_sha256 "$TEST_SHA" \
+  --el test_size "$TEST_SIZE"
+for i in $(seq 1 15); do
+  if adb logcat -d -s UpdaterTiming 2>/dev/null | grep -q "download ci-test.apk: already complete, no network"; then break; fi
+  sleep 2
+done
+REQ_AFTER=$(grep -c "GET ci-test.apk " ci-requests.log || true)
+echo "ci-test.apk requests before/after completed re-run: $REQ_BEFORE -> $REQ_AFTER"
+if [ "$REQ_BEFORE" = "$REQ_AFTER" ]; then
+  echo "OK: completed re-run fetched nothing"
+else
+  note_fail "completed re-run fetched from the network ($REQ_BEFORE -> $REQ_AFTER requests)"
+fi
+
+# --- Mismatch preserves the previous completed file (v0.2.8) ------
+# The same file name with a wrong expected hash downloads, fails
+# verification, and must leave the previously completed (and
+# published) file untouched.
+adb shell am start -n $PKG/.MainActivity \
+  --es test_file ci-test.apk \
+  --es test_url http://10.0.2.2:8123/ci-test.apk \
+  --es test_sha256 "$BAD_SHA" \
+  --el test_size "$TEST_SIZE"
+sleep 15
+adb pull /sdcard/Download/apps-updater/ci-test.apk ci-test-after-mismatch.apk >/dev/null 2>&1 || true
+GOT_SHA2=$(sha256sum ci-test-after-mismatch.apk 2>/dev/null | cut -d' ' -f1)
+if [ "$GOT_SHA2" = "$TEST_SHA" ]; then
+  echo "OK: mismatched re-download preserved the previous completed file"
+else
+  note_fail "mismatched re-download destroyed the previous completed file (got '$GOT_SHA2')"
+fi
+
+# --- Resume after interruption (v0.2.8) ---------------------------
+# drop_always cuts every Range response after 512 KiB. Each of the
+# 4 segments advances through its bounded retries and the download
+# ends incomplete with the partial kept; a second trigger against
+# the healthy URL must resume from the stored offsets, fetching
+# well under the full size and never restarting a segment.
+adb shell am start -n $PKG/.MainActivity \
+  --es test_file ci-resume.apk \
+  --es test_url "http://10.0.2.2:8123/ci-test.apk?drop_always=524288" \
+  --es test_sha256 "$TEST_SHA" \
+  --el test_size "$TEST_SIZE"
+INCOMPLETE=0
+for i in $(seq 1 45); do
+  if adb logcat -d -s UpdaterTiming 2>/dev/null | grep -q "download ci-resume.apk: incomplete"; then INCOMPLETE=1; break; fi
+  sleep 2
+done
+if [ "$INCOMPLETE" = 1 ]; then
+  echo "OK: interrupted download reported incomplete with partial kept"
+else
+  note_fail "interrupted download did not report incomplete (see download-logcat.txt)"
+fi
+if adb shell "test -e /sdcard/Download/apps-updater/ci-resume.apk.done.json" 2>/dev/null; then
+  note_fail "incomplete download produced a done marker"
+else
+  echo "OK: incomplete download produced no done marker"
+fi
+LOG_LINES_BEFORE_RESUME=$(wc -l < ci-requests.log)
+adb shell am start -n $PKG/.MainActivity \
+  --es test_file ci-resume.apk \
+  --es test_url http://10.0.2.2:8123/ci-test.apk \
+  --es test_sha256 "$TEST_SHA" \
+  --el test_size "$TEST_SIZE"
+RESUME_OK=0
+for i in $(seq 1 30); do
+  if adb shell "test -e /sdcard/Download/apps-updater/ci-resume.apk.done.json" 2>/dev/null; then RESUME_OK=1; break; fi
+  sleep 2
+done
+if [ "$RESUME_OK" = 1 ]; then
+  echo "OK: resumed download completed"
+else
+  note_fail "resumed download did not complete within 60s"
+fi
+adb pull /sdcard/Download/apps-updater/ci-resume.apk ci-resume-downloaded.apk >/dev/null 2>&1 || true
+RESUME_SHA=$(sha256sum ci-resume-downloaded.apk 2>/dev/null | cut -d' ' -f1)
+if [ "$RESUME_SHA" = "$TEST_SHA" ]; then
+  echo "OK: resumed bytes match the payload SHA-256"
+else
+  note_fail "resumed bytes SHA-256 mismatch (got '$RESUME_SHA')"
+fi
+# Evidence from the request log: bytes fetched in the resume phase
+# must be far under the full payload, and no resume-phase request
+# may start at a segment boundary (that would be a restart).
+tail -n +$((LOG_LINES_BEFORE_RESUME + 1)) ci-requests.log > ci-resume-requests.log
+cat ci-resume-requests.log
+RESUME_SENT=$(awk '{for (i=1;i<=NF;i++) if ($i ~ /^sent=/) {sub("sent=","",$i); s+=$i}} END {print s+0}' ci-resume-requests.log)
+echo "resume phase fetched $RESUME_SENT of $TEST_SIZE bytes"
+if [ "$RESUME_SENT" -gt 0 ] && [ "$RESUME_SENT" -lt $((TEST_SIZE / 2)) ]; then
+  echo "OK: resume fetched only the missing tail"
+else
+  note_fail "resume fetched $RESUME_SENT bytes (expected well under half of $TEST_SIZE)"
+fi
+if grep -Eq "range=(0|2097152|4194304|6291456)-" ci-resume-requests.log; then
+  note_fail "resume restarted a segment from its boundary (see ci-resume-requests.log)"
+else
+  echo "OK: resume continued inside segments, no segment restarted"
+fi
+
+# --- Range-ignoring server falls back safely (v0.2.8) -------------
+adb shell am start -n $PKG/.MainActivity \
+  --es test_file ci-ignore.apk \
+  --es test_url "http://10.0.2.2:8123/ci-test.apk?ignore_range=1" \
+  --es test_sha256 "$TEST_SHA" \
+  --el test_size "$TEST_SIZE"
+IGNORE_OK=0
+for i in $(seq 1 30); do
+  if adb shell "test -e /sdcard/Download/apps-updater/ci-ignore.apk.done.json" 2>/dev/null; then IGNORE_OK=1; break; fi
+  sleep 2
+done
+adb pull /sdcard/Download/apps-updater/ci-ignore.apk ci-ignore-downloaded.apk >/dev/null 2>&1 || true
+IGNORE_SHA=$(sha256sum ci-ignore-downloaded.apk 2>/dev/null | cut -d' ' -f1)
+if [ "$IGNORE_OK" = 1 ] && [ "$IGNORE_SHA" = "$TEST_SHA" ]; then
+  echo "OK: Range-ignoring server still produced the correct file"
+else
+  note_fail "Range-ignoring server leg failed (done=$IGNORE_OK sha='$IGNORE_SHA')"
+fi
+if adb logcat -d -s UpdaterTiming 2>/dev/null | grep -q "download ci-ignore.apk: Range ignored"; then
+  echo "OK: Range-ignored response was detected before writing"
+else
+  note_fail "Range-ignored response was not detected (see download-logcat.txt)"
+fi
+adb logcat -d -s UpdaterTiming > download-logcat.txt 2>&1 || true
+cp ci-requests.log ci-requests-final.log 2>/dev/null || true
+
 kill $HTTP_PID 2>/dev/null || true
 
 # --- Failed-scan resilience (v0.2.2) ------------------------------
@@ -277,6 +411,42 @@ sleep 5
 # visually, not only via logcat.
 for i in 1 2 3 4 5; do adb shell input swipe 540 1600 540 500 250 >/dev/null 2>&1; sleep 1; done
 screencap screenshot-scrolled.png
+
+# --- Wi-Fi auto-update wiring (v0.2.8) ----------------------------
+# The job must be armed (JobScheduler holds a pending job for this
+# package), the toggle must be on the main screen, and one forced
+# pass through the debug hook must scan and select candidates
+# through the real code path. The emulator network is not Wi-Fi,
+# hence the force flag; on a device the job constraint plus the
+# route re-check gate the run.
+adb shell dumpsys jobscheduler > dumpsys-jobscheduler.txt 2>&1 || true
+if grep -q "$PKG" dumpsys-jobscheduler.txt; then
+  echo "OK: auto-update job is armed in JobScheduler"
+else
+  note_fail "no pending auto-update job found in dumpsys jobscheduler"
+fi
+adb shell am start -n $PKG/.MainActivity >/dev/null 2>&1
+sleep 3
+adb shell uiautomator dump /sdcard/window_dump_auto.xml >/dev/null 2>&1 || true
+adb pull /sdcard/window_dump_auto.xml window_dump_auto.xml >/dev/null 2>&1 || true
+if grep -q "Wi-Fi自動更新" window_dump_auto.xml; then
+  echo "OK: Wi-Fi auto-update status/toggle is on the main screen"
+else
+  note_fail "Wi-Fi auto-update UI not found on the main screen"
+fi
+adb shell am start -n $PKG/.MainActivity --ez test_auto_update true >/dev/null 2>&1
+AUTO_OK=0
+for i in $(seq 1 45); do
+  if adb logcat -d -s UpdaterTiming 2>/dev/null | grep -q "auto update: checked"; then AUTO_OK=1; break; fi
+  sleep 2
+done
+adb logcat -d -s UpdaterTiming > auto-logcat.txt 2>&1 || true
+cat auto-logcat.txt
+if [ "$AUTO_OK" = 1 ]; then
+  echo "OK: auto-update pass scanned and selected candidates"
+else
+  note_fail "auto-update pass did not reach candidate selection (see auto-logcat.txt)"
+fi
 
 adb shell dumpsys activity activities > dumpsys-activities.txt 2>&1 || true
 adb logcat -d -v threadtime > logcat.txt 2>&1 || true

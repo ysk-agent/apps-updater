@@ -26,6 +26,12 @@
          type for data transfers and needs its own permission. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Wi-Fi auto-update (v0.2.8): reading the active network's
+         transports to prove the default route is unmetered Wi-Fi
+         before any automatic traffic, and re-arming the persisted
+         job after boot. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:label="Apps Updater"
@@ -67,6 +73,28 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="dev.moriya.appsupdater.INSTALL_STATUS" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Wi-Fi auto-update job (v0.2.8). The job's required
+             network is a Wi-Fi transport, so the system starts
+             this only on Wi-Fi; the runner re-checks the route
+             before any traffic. BIND_JOB_SERVICE is the platform
+             requirement for JobService declarations. -->
+        <service
+            android:name=".AutoUpdateJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Re-arms the auto-update job after boot and after this
+             app replaces itself. Both are protected system
+             broadcasts. -->
+        <receiver
+            android:name=".AutoUpdateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

@@ -286,7 +286,16 @@ object GitHubSource {
      *  the hardcoded [FILE_REPO] map is the fallback. The first-ever
      *  scan (no persisted list) is discovery-first, exactly like
      *  v0.1.13 plus parallel fetching. */
-    fun fetchAll(context: Context): List<ApkItem> {
+    /** One scan at a time (v0.2.8): the Wi-Fi auto-update job
+     *  scans in the background while MainActivity may scan in the
+     *  foreground, and the per-scan caches above are shared
+     *  mutable state. Callers queue instead of racing. */
+    private val scanLock = Any()
+
+    fun fetchAll(context: Context): List<ApkItem> =
+        synchronized(scanLock) { fetchAllLocked(context) }
+
+    private fun fetchAllLocked(context: Context): List<ApkItem> {
         val totalStart = Timing.now()
         val timings = ScanTimings()
         lastScanTimings = timings

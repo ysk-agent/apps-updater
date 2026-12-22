@@ -73,6 +73,11 @@ jobs:
             logcat.txt
             probe-logcat.txt
             download-logcat.txt
+            auto-logcat.txt
+            ci-requests-final.log
+            ci-resume-requests.log
+            dumpsys-jobscheduler.txt
+            window_dump_auto.xml
             dumpsys-activities.txt
             window_dump.xml
             window_dump_fail.xml
